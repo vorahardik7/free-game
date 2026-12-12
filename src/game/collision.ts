@@ -58,6 +58,8 @@ function boundsForCollider(collider: Collider): { minX: number; maxX: number; mi
 export class SpatialHash {
   private readonly cellSize: number;
 
+  moving: Collider[] = [];
+
   private buckets = new Map<string, Collider[]>();
 
   constructor(cellSize: number) {
@@ -117,6 +119,10 @@ export class SpatialHash {
       }
     }
 
+    for(const car of this.moving) {
+      const b=car.aabb;
+      if(pos.x+radius>=b.minX && pos.x-radius<=b.maxX && pos.z+radius>=b.minZ && pos.z-radius<=b.maxZ) result.push(car);
+    }
     return result;
   }
 }
@@ -146,15 +152,15 @@ function circleVsAabb(pos: THREE.Vector3, radius: number, collider: Collider): T
 
   const minEdge = Math.min(left, right, front, back);
   if (minEdge === left) {
-    return new THREE.Vector2(-(radius - left), 0);
+    return new THREE.Vector2(-(radius + left), 0);
   }
   if (minEdge === right) {
-    return new THREE.Vector2(radius - right, 0);
+    return new THREE.Vector2(radius + right, 0);
   }
   if (minEdge === front) {
-    return new THREE.Vector2(0, radius - front);
+    return new THREE.Vector2(0, radius + front);
   }
-  return new THREE.Vector2(0, -(radius - back));
+  return new THREE.Vector2(0, -(radius + back));
 }
 
 function circleVsObb(pos: THREE.Vector3, radius: number, obb: Obb2): THREE.Vector2 | null {
@@ -186,13 +192,13 @@ function circleVsObb(pos: THREE.Vector3, radius: number, obb: Obb2): THREE.Vecto
     const bottom = Math.abs(-obb.halfZ - lz);
     const minEdge = Math.min(left, right, top, bottom);
     if (minEdge === left) {
-      pushLocal.set(-(radius - left), 0);
+      pushLocal.set(-(radius + left), 0);
     } else if (minEdge === right) {
-      pushLocal.set(radius - right, 0);
+      pushLocal.set(radius + right, 0);
     } else if (minEdge === top) {
-      pushLocal.set(0, radius - top);
+      pushLocal.set(0, radius + top);
     } else {
-      pushLocal.set(0, -(radius - bottom));
+      pushLocal.set(0, -(radius + bottom));
     }
   }
 
@@ -223,31 +229,21 @@ export function resolveMotion(
 
   for (let i = 0; i < steps; i += 1) {
     position.x += stepX;
-    const xNeighbors = hash.query(position, radius + 0.25);
-    for (const collider of xNeighbors) {
-      if (!collider.blocking || (filter && !filter(collider))) {
-        continue;
-      }
-      const push = separationVector(position, radius, collider);
-      if (push && Math.abs(push.x) > 1e-5) {
-        position.x += push.x;
-        contactCount += 1;
-        blocked += Math.min(Math.abs(push.x), Math.abs(stepX));
-      }
-    }
-
     position.z += stepZ;
-    const zNeighbors = hash.query(position, radius + 0.25);
-    for (const collider of zNeighbors) {
-      if (!collider.blocking || (filter && !filter(collider))) {
-        continue;
-      }
-      const push = separationVector(position, radius, collider);
-      if (push && Math.abs(push.y) > 1e-5) {
+    // Resolve complete contact normals so rotated walls slide in either axis.
+    for (let pass = 0; pass < 3; pass += 1) {
+      let corrected = false;
+      for (const collider of hash.query(position, radius + 0.25)) {
+        if (!collider.blocking || (filter && !filter(collider))) continue;
+        const push = separationVector(position, radius, collider);
+        if (!push || push.lengthSq() < 1e-10) continue;
+        position.x += push.x;
         position.z += push.y;
         contactCount += 1;
-        blocked += Math.min(Math.abs(push.y), Math.abs(stepZ));
+        blocked += Math.max(0, -(push.x * stepX + push.y * stepZ) / Math.max(Math.hypot(stepX, stepZ), 1e-6));
+        corrected = true;
       }
+      if (!corrected) break;
     }
   }
 
@@ -262,6 +258,7 @@ export function resolveMotion(
 
 export function collidesAtAltitude(position: THREE.Vector3, radius: number, colliders: Collider[], altitudePadding = 2): boolean {
   for (const collider of colliders) {
+    if (!collider.blocking || position.y + altitudePadding < collider.aabb.minY) continue;
     const nearestX = clamp(position.x, collider.aabb.minX, collider.aabb.maxX);
     const nearestZ = clamp(position.z, collider.aabb.minZ, collider.aabb.maxZ);
     const dx = position.x - nearestX;

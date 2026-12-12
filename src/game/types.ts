@@ -4,14 +4,7 @@ export type VehicleId = "cab" | "plane";
 
 export type VehicleMode = "ground" | "airborne" | "takeoff-roll" | "landing-roll";
 
-export type ColliderKind =
-  | "building"
-  | "tree"
-  | "prop"
-  | "curb"
-  | "barrier"
-  | "runway"
-  | "water-edge";
+export type ColliderKind = "building" | "tree" | "prop" | "curb" | "barrier" | "runway" | "water-edge";
 
 export type ZoneId = "downtown" | "residential" | "park" | "airport" | "waterfront";
 
@@ -56,22 +49,6 @@ export interface RoadTile {
   sidewalks: boolean;
 }
 
-export interface BuildingArchetype {
-  id:
-    | "glass-office"
-    | "stepped-tower"
-    | "art-deco-midrise"
-    | "podium-tower"
-    | "residential-balcony"
-    | "corner-rounded"
-    | "warehouse-loft"
-    | "hangar-terminal";
-  footprint: number;
-  minHeight: number;
-  maxHeight: number;
-  materialSet: "glass" | "concrete" | "brick" | "metal";
-}
-
 export type PedestrianState = "walk" | "wait" | "dodge" | "fade";
 
 export interface SidewalkNode {
@@ -113,7 +90,6 @@ export interface WorldConfig {
   tileSize: number;
   gridHalf: number;
   pedestrianCap: number;
-  treeCount: number;
   runwayTakeoffSpeed: number;
   runwayRollDistance: number;
   worldLimit: number;
@@ -153,22 +129,31 @@ export interface VehicleState {
   verticalSpeed: number;
   rollDistance: number;
   lastImpact: number;
+  steering: number;
+  slip: number;
+  pitch: number;
+  pitchRate: number;
 }
 
 export interface HudSnapshot {
+  jobIndex: number;
+  goal: string;
+  reward: number;
+  remaining: number;
+  streak: number;
+  comfort: number;
   vehicle: VehicleId;
   mode: VehicleMode;
   money: number;
   rating: number;
   rides: number;
   speed: number;
-  message: string;
   objective: "Pickup" | "Dropoff";
-  serviceState: "searching" | "boarding" | "in-ride";
+  serviceState: "searching" | "boarding" | "exiting" | "in-ride";
+  turn: string;
   targetDistance: number;
   recentEvent: string;
   collisionPulse: number;
-  farePenalty: number;
   fps: number;
   hasPassenger: boolean;
   worldLimit: number;

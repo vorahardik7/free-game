@@ -1,11 +1,42 @@
 "use client";
 
-import { useEffect, useMemo, useRef, useState } from "react";
+import { useEffect, useRef, useState, useSyncExternalStore } from "react";
+import {
+  Lock,
+  Paintbrush,
+  ChevronRight,
+  ChevronsRight,
+  Gamepad2,
+  Maximize,
+  Minimize,
+  Music2,
+  Pause,
+  Play,
+  SkipForward,
+  Star,
+  Trophy,
+  Volume2,
+  VolumeX,
+  X,
+  Timer,
+  CarFront,
+  Plane,
+  Infinity as InfinityIcon,
+  Map,
+  MapPin,
+} from "lucide-react";
+import { createMotor } from "@/game/audio";
+import type { Weather } from "@/game/weather";
+import { builds, paints, fares, SHIFT_SECONDS, type DriveMode } from "@/game/dispatch";
 import { INITIAL_HUD_STATE } from "@/game/hud-state";
-import { GameRuntime } from "@/game/runtime";
+import type { GameRuntime } from "@/game/runtime";
+import { Atlas } from "@/components/Atlas";
+import { district } from "@/game/city";
+import { Minimap, type MinimapHandle } from "@/components/Minimap";
 import type { HudSnapshot } from "@/game/types";
 
 const MUSIC_FILES = [
+  "Pacific Afterglow.mp3",
   "Naruto - Konohamaru's Theme - ssj5Bardock (128k).mp3",
   "Naruto OST 2 - Afternoon of Konoha - ostdelta1 (128k).mp3",
   "Naruto OST 2 - Alone - ostdelta1 (128k).mp3",
@@ -15,41 +46,43 @@ const MUSIC_FILES = [
 ];
 
 function trackLabel(fileName: string): string {
-  return fileName.replace(" (128k).mp3", "").replace("Naruto OST 2 - ", "");
-}
-
-function rotate(dx: number, dz: number, angle: number): { x: number; z: number } {
-  const c = Math.cos(angle);
-  const s = Math.sin(angle);
-  return {
-    x: dx * c - dz * s,
-    z: dx * s + dz * c,
-  };
-}
-
-function cardinalFromVector(dx: number, dz: number): string {
-  const angle = Math.atan2(dx, dz);
-  const dirs = ["N", "NE", "E", "SE", "S", "SW", "W", "NW"];
-  const idx = Math.round((angle / (Math.PI * 2)) * 8) & 7;
-  return dirs[idx] ?? "N";
+  return fileName.replace(/( \(128k\))?\.mp3$/, "").replace("Naruto OST 2 - ", "");
 }
 
 export default function Home() {
+  const minimapRef = useRef<MinimapHandle>(null);
   const mountRef = useRef<HTMLDivElement | null>(null);
   const runtimeRef = useRef<GameRuntime | null>(null);
   const audioRef = useRef<HTMLAudioElement | null>(null);
   const [hud, setHud] = useState<HudSnapshot>(INITIAL_HUD_STATE);
-  const [gameStarted, setGameStarted] = useState(false);
+  const [mode, setMode] = useState<DriveMode | null>(null);
+  const gameStarted = !!mode;
+  const motor = useRef<ReturnType<typeof createMotor> | null>(null);
+  const [weather, setWeather] = useState<Weather>("Cycle");
+  const [kit, setKit] = useState(0);
+  const profile = useRef({ cash: 0, rides: 0, stars: 0 });
+  const [career, setCareer] = useState(profile.current);
+  const [paint, setPaint] = useState(0);
+  const [view, setView] = useState(0.75);
+  const [garage, setGarage] = useState("");
+  const [best, setBest] = useState(0);
+  const [fullscreen, setFullscreen] = useState(false);
+  const finished = mode === "shift" && hud.remaining === 0;
+  const job = fares[hud.jobIndex];
+  const [atlas, setAtlas] = useState(false);
+  const [ready, setReady] = useState(false);
+  const [error, setError] = useState("");
+  const [paused, setPaused] = useState(false);
+  const [help, setHelp] = useState(false);
   const [trackIndex, setTrackIndex] = useState(0);
   const [musicOn, setMusicOn] = useState(false);
-  const [volume, setVolume] = useState(0.48);
+  const [volume, setVolume] = useState(0.28);
 
-  const debugEnabled = useMemo(() => {
-    if (typeof window === "undefined") {
-      return false;
-    }
-    return new URLSearchParams(window.location.search).get("debug") === "1";
-  }, []);
+  const debugEnabled = useSyncExternalStore(
+    () => () => {},
+    () => new URLSearchParams(window.location.search).get("debug") === "1",
+    () => false,
+  );
 
   useEffect(() => {
     if (!audioRef.current) return;
@@ -57,35 +90,86 @@ export default function Home() {
   }, [volume]);
 
   useEffect(() => {
-    if (!gameStarted) return;
     const mount = mountRef.current;
-    if (!mount) {
-      return;
-    }
+    if (!mount) return;
+    let cancelled = false;
+    let runtime: GameRuntime | undefined;
+    void import("@/game/runtime")
+      .then(async ({ GameRuntime }) => {
+        if (cancelled) return;
+        runtime = new GameRuntime({
+          mount,
+          onHud: (snapshot) => {
+            setHud(snapshot);
+            if (!snapshot.remaining) {
+              setBest((previous) => Math.max(previous, snapshot.money));
+              try {
+                const saved = Number(localStorage.getItem("sunset-best")) || 0;
+                if (snapshot.money > saved) localStorage.setItem("sunset-best", String(snapshot.money));
+              } catch {}
+            }
+          },
+          onFare: (cash, rating) => {
+            const previous = profile.current;
+            const next = {
+              cash: previous.cash + cash,
+              rides: previous.rides + 1,
+              stars: previous.stars + rating,
+            };
+            profile.current = next;
+            setCareer(next);
+            try {
+              localStorage.setItem("sunset-career", JSON.stringify(next));
+            } catch {}
+          },
+          debug: debugEnabled,
+          onPause: setPaused,
+          onNavigation: (frame, dt) => minimapRef.current?.update(frame, dt),
+        });
+        runtimeRef.current = runtime;
+        await runtime.start();
+        if (cancelled) return;
 
-    const runtime = new GameRuntime({
-      mount,
-      onHud: setHud,
-      debug: debugEnabled,
-    });
-
-    runtime.start();
-    runtimeRef.current = runtime;
-
+        setReady(true);
+        try {
+          const record = Number(localStorage.getItem("sunset-best")) || 0;
+          setBest(record);
+          const saved = JSON.parse(localStorage.getItem("sunset-career") || "{}");
+          if ([saved?.cash, saved?.rides, saved?.stars].every((n) => Number.isFinite(n) && n >= 0)) {
+            profile.current = saved;
+            setCareer(saved);
+          }
+          const choice = Number(localStorage.getItem("sunset-kit"));
+          if (builds[choice]?.unlock <= profile.current.cash) setKit(choice);
+          const selected = Number(localStorage.getItem("sunset-paint"));
+          if (paints[selected]?.unlock <= record) setPaint(selected);
+        } catch {}
+      })
+      .catch(() => {
+        runtime?.stop();
+        setError("The city could not load. Enable hardware acceleration in your browser, then reload.");
+      });
     return () => {
-      runtime.stop();
+      cancelled = true;
+      runtime?.stop();
+      motor.current?.close();
+      motor.current = null;
       runtimeRef.current = null;
     };
-  }, [debugEnabled, gameStarted]);
+  }, [debugEnabled]);
 
   useEffect(() => {
-    if (!audioRef.current || !gameStarted) return;
-    if (musicOn) {
+    if (!audioRef.current) return;
+    if (musicOn && (!gameStarted || !paused)) {
       void audioRef.current.play().catch(() => undefined);
     } else {
       audioRef.current.pause();
     }
-  }, [gameStarted, musicOn, trackIndex]);
+  }, [gameStarted, musicOn, trackIndex, paused]);
+
+  useEffect(() => {
+    motor.current?.update(hud.speed, hud.recentEvent, musicOn && mode && !paused ? volume : 0);
+  }, [hud.speed, hud.recentEvent, musicOn, mode, paused, volume]);
 
   const toggleMusic = (): void => {
     if (!audioRef.current) return;
@@ -93,187 +177,494 @@ export default function Home() {
       audioRef.current.pause();
       setMusicOn(false);
     } else {
-      void audioRef.current.play().then(() => setMusicOn(true)).catch(() => undefined);
+      if (window.AudioContext) motor.current ??= createMotor();
+      void audioRef.current
+        .play()
+        .then(() => setMusicOn(true))
+        .catch(() => undefined);
     }
   };
 
   const nextTrack = (): void => {
+    if (window.AudioContext) motor.current ??= createMotor();
     setTrackIndex((prev) => (prev + 1) % MUSIC_FILES.length);
     setMusicOn(true);
   };
 
-  const startGame = (): void => {
-    const initial = Math.floor(Math.random() * MUSIC_FILES.length);
-    setTrackIndex(initial);
-    setGameStarted(true);
-    setMusicOn(true);
+  useEffect(() => {
+    const sync = () => setFullscreen(!!document.fullscreenElement);
+    const back = (event: KeyboardEvent) => {
+      if (event.key === "Escape" && (help || garage)) {
+        event.preventDefault();
+        setHelp(false);
+        setGarage("");
+      }
+    };
+    document.addEventListener("fullscreenchange", sync);
+    window.addEventListener("keydown", back, true);
+    return () => {
+      document.removeEventListener("fullscreenchange", sync);
+      window.removeEventListener("keydown", back, true);
+    };
+  }, [help, garage]);
+
+  function showMap() {
+    runtimeRef.current?.setPaused(true);
+    setAtlas(true);
+  }
+  function closeMap(index?: number) {
+    if (index !== undefined) runtimeRef.current?.selectFare(index);
+    setAtlas(false);
+    runtimeRef.current?.setPaused(false);
+  }
+  useEffect(() => {
+    function handle(e: KeyboardEvent) {
+      if (e.repeat || !mode || help || finished || e.metaKey || e.ctrlKey) return;
+      if (atlas && (e.key === "Escape" || e.key.toLowerCase() === "m")) {
+        e.preventDefault();
+        closeMap();
+      } else if (!paused && e.key.toLowerCase() === "m") {
+        e.preventDefault();
+        showMap();
+      }
+    }
+    window.addEventListener("keydown", handle, true);
+    return () => window.removeEventListener("keydown", handle, true);
+  }, [mode, help, atlas, paused, finished]);
+
+  const startGame = (next: DriveMode) => {
+    setMode(next);
+    setHud({ ...INITIAL_HUD_STATE, remaining: SHIFT_SECONDS });
+    runtimeRef.current?.configureCab(kit);
+    runtimeRef.current?.paint(paints[paint].color, false);
+    runtimeRef.current?.begin(next);
   };
 
-  const collisionClass = hud.collisionPulse > 0.15 ? "is-colliding" : "";
-  const serviceLabel = hud.serviceState === "boarding" ? "Boarding" : hud.serviceState === "in-ride" ? "Fare Running" : "Searching";
-  const targetX = hud.hasPassenger ? hud.dropoffX : hud.pickupX;
-  const targetZ = hud.hasPassenger ? hud.dropoffZ : hud.pickupZ;
-  const worldDx = targetX - hud.playerX;
-  const worldDz = targetZ - hud.playerZ;
-  const distanceMeters = Math.round(hud.targetDistance * 3.4);
-  const dirLabel = cardinalFromVector(worldDx, worldDz);
+  const previewPaint = (index: number, build = kit, angle = view) => {
+    setView(angle);
+    setKit(build);
+    runtimeRef.current?.configureCab(build);
+    setPaint(index);
+    setGarage(runtimeRef.current?.paint(paints[index].color, true, angle) || "");
+    try {
+      localStorage.setItem("sunset-kit", String(build));
+      localStorage.setItem("sunset-paint", String(index));
+    } catch {}
+  };
+  const leave = () => {
+    runtimeRef.current?.end();
+    setHelp(false);
+    setMode(null);
+  };
 
-  // Minimap calculations - world-space positions mapped to minimap
-  const gridHalf = 9;
-  const tileSize = 24;
-  const worldSpan = (gridHalf * 2 + 1) * tileSize;
-  const worldMin = -gridHalf * tileSize - tileSize / 2;
-  const toMapPct = (worldVal: number): number => ((worldVal - worldMin) / worldSpan) * 100;
-  const playerMapX = toMapPct(hud.playerX);
-  const playerMapY = toMapPct(hud.playerZ);
-  const targetMapX = toMapPct(targetX);
-  const targetMapY = toMapPct(targetZ);
-
-  // Compass arrow: angle from player heading to target
-  const local = rotate(worldDx, worldDz, -hud.heading);
-  const compassAngle = Math.atan2(local.x, local.z) * (180 / Math.PI);
-
-  if (!gameStarted) {
-    return (
-      <div className="start-screen">
-        <div className="start-content">
-          <h1 className="start-title">Golden Hour Rides</h1>
-          <p className="start-subtitle">Coastal Cab + Air Service</p>
-
-          <div className="controls-grid">
-            <div className="control-card">
-              <h3>City Cab</h3>
-              <div className="control-row"><kbd>W</kbd><kbd>A</kbd><kbd>S</kbd><kbd>D</kbd> <span>Drive</span></div>
-              <div className="control-row"><kbd>Shift</kbd> <span>Boost</span></div>
-            </div>
-            <div className="control-card">
-              <h3>Sky Hopper</h3>
-              <div className="control-row"><kbd>W</kbd><kbd>S</kbd> <span>Throttle</span></div>
-              <div className="control-row"><kbd>A</kbd><kbd>D</kbd> <span>Turn</span></div>
-              <div className="control-row"><kbd>Q</kbd> <span>Climb</span></div>
-              <div className="control-row"><kbd>E</kbd> <span>Descend</span></div>
-            </div>
-            <div className="control-card">
-              <h3>Switch Vehicle</h3>
-              <div className="control-row"><kbd>1</kbd> <span>City Cab</span></div>
-              <div className="control-row"><kbd>2</kbd> <span>Sky Hopper</span></div>
-            </div>
-          </div>
-
-          <p className="start-goal">Pick up passengers and deliver them to earn money</p>
-
-          <button className="start-button" onClick={startGame}>
-            Start Game
-          </button>
-        </div>
-      </div>
-    );
-  }
+  const sound = (
+    <button className="icon" aria-label={musicOn ? "Mute sound" : "Enable sound"} onClick={toggleMusic}>
+      {musicOn ? <Volume2 /> : <VolumeX />}
+    </button>
+  );
+  const distance = Math.round(hud.targetDistance * 3.4);
+  const time = Math.floor(hud.remaining / 60) + ":" + String(hud.remaining % 60).padStart(2, "0");
+  const touchControl = (key: string, label: string) => (
+    <button
+      type="button"
+      aria-label={label === "←" ? "Steer left" : label === "→" ? "Steer right" : label}
+      onKeyDown={(event) => {
+        if (event.key === "Enter" || event.key === " ") {
+          event.preventDefault();
+          runtimeRef.current?.setInput(key, true);
+        }
+      }}
+      onKeyUp={(event) => {
+        if (event.key === "Enter" || event.key === " ") runtimeRef.current?.setInput(key, false);
+      }}
+      onBlur={() => runtimeRef.current?.setInput(key, false)}
+      onPointerDown={(event) => {
+        event.preventDefault();
+        event.currentTarget.setPointerCapture(event.pointerId);
+        runtimeRef.current?.setInput(key, true);
+      }}
+      onPointerUp={() => runtimeRef.current?.setInput(key, false)}
+      onPointerCancel={() => runtimeRef.current?.setInput(key, false)}
+      onLostPointerCapture={() => runtimeRef.current?.setInput(key, false)}
+    >
+      {label}
+    </button>
+  );
 
   return (
-    <div className={`game-shell ${collisionClass}`}>
+    <main className={`game-shell ${hud.collisionPulse > 0.15 ? "impact" : ""}`}>
       <audio
         ref={audioRef}
-        src={`/music/${encodeURIComponent(MUSIC_FILES[trackIndex] ?? "")}`}
-        preload="auto"
-        onEnded={() => setTrackIndex((prev) => (prev + 1) % MUSIC_FILES.length)}
+        src={`/music/${encodeURIComponent(MUSIC_FILES[trackIndex])}`}
+        preload="none"
+        onEnded={nextTrack}
       />
       <div className="canvas-host" ref={mountRef} />
-
-      <header className="hud-top-shell">
-        <div className="stat-cards">
-          <div className="stat-card money">
-            <span className="stat-value">${hud.money}</span>
-            <span className="stat-label">Money</span>
+      {!mode ? (
+        <div className="menu" inert={help || !!garage}>
+          <div className="tools">
+            {sound}
+            <button
+              className="icon fullscreen"
+              aria-label={fullscreen ? "Exit fullscreen" : "Fullscreen"}
+              onClick={() =>
+                fullscreen
+                  ? void document.exitFullscreen()
+                  : void document.documentElement.requestFullscreen?.()
+              }
+            >
+              {fullscreen ? <Minimize /> : <Maximize />}
+            </button>
           </div>
-          <div className="stat-card">
-            <span className="stat-value">{hud.speed}</span>
-            <span className="stat-label">mph</span>
+          <div className="intro">
+            <h1>
+              <span>
+                Cab
+                <i />
+              </span>
+              <span>Missions</span>
+              <em>Sunset City</em>
+            </h1>
+            <div className="options">
+              <button className="stripe primary" disabled={!ready} onClick={() => startGame("shift")}>
+                <Play fill="currentColor" />
+                <b>{ready ? "Start shift" : error ? "Unavailable" : "Loading city…"}</b>
+                <ChevronsRight />
+              </button>
+              <button className="stripe" disabled={!ready} onClick={() => startGame("cruise")}>
+                <InfinityIcon />
+                <b>Free roam</b>
+                <ChevronRight />
+              </button>
+              <button className="stripe" onClick={() => setHelp(true)}>
+                <Gamepad2 />
+                <b>How to play</b>
+                <ChevronRight />
+              </button>
+              {error && <p role="alert">{error}</p>}
+            </div>
           </div>
-          <div className="stat-card">
-            <span className="stat-value">{distanceMeters}m</span>
-            <span className="stat-label">to {hud.objective}</span>
-          </div>
-          <div className="stat-card">
-            <span className="stat-value">{hud.rating.toFixed(1)}</span>
-            <span className="stat-label">Rating</span>
-          </div>
-          <div className="stat-card">
-            <span className="stat-value">{hud.rides}</span>
-            <span className="stat-label">Rides</span>
-          </div>
+          <button className="garage" disabled={!ready} onClick={() => previewPaint(paint)}>
+            <Paintbrush />
+            Garage
+          </button>
+          <footer>
+            <Trophy />
+            <span>Best shift</span>
+            <strong>${best.toLocaleString("en-US")}</strong>
+          </footer>
         </div>
-
-        <div className="right-hud-stack">
-          <div className="mini-map">
-            <div className="mini-map-inner" style={hud.minimapDataUrl ? { backgroundImage: `url(${hud.minimapDataUrl})`, backgroundSize: "cover" } : undefined}>
-              <svg className="map-route" viewBox="0 0 100 100" preserveAspectRatio="none">
-                <line x1={playerMapX} y1={playerMapY} x2={targetMapX} y2={targetMapY} />
-              </svg>
-              <i className="marker player" style={{ left: `${playerMapX}%`, top: `${playerMapY}%` }} />
-              <i
-                className={`marker target ${hud.hasPassenger ? "dropoff" : "pickup"}`}
-                style={{ left: `${targetMapX}%`, top: `${targetMapY}%` }}
+      ) : (
+        <>
+          <div className="hud" inert={paused}>
+            <div className="score">
+              <strong>${hud.money}</strong>
+              <span>
+                <Star size={15} fill="currentColor" />
+                {hud.rating.toFixed(1)} · {hud.rides} {hud.rides === 1 ? "ride" : "rides"}
+              </span>
+            </div>
+            <div className={`clock ${mode === "shift" && hud.remaining <= 20 ? "urgent" : ""}`}>
+              {mode === "shift" ? (
+                <>
+                  <Timer />
+                  {time}
+                </>
+              ) : (
+                <>
+                  <InfinityIcon />
+                  Free roam
+                </>
+              )}
+            </div>
+            <div className="tools">
+              {sound}
+              <button className="icon" aria-label="Pause" onClick={() => runtimeRef.current?.setPaused(true)}>
+                <Pause fill="currentColor" />
+              </button>
+            </div>
+            {hud.recentEvent && (
+              <div className="toast" role="status">
+                {hud.recentEvent}
+              </div>
+            )}
+            <div className="gps">
+              <div className="map-wrap">
+                <Minimap
+                  ref={minimapRef}
+                  mapUrl={hud.minimapDataUrl}
+                  objective={hud.objective}
+                  distance={distance}
+                />
+                <button className="open-map" aria-label="Open dispatch map" onClick={showMap}>
+                  <Map size={14} /> {district(hud.playerX, hud.playerZ)}
+                </button>
+              </div>
+              <div className={hud.hasPassenger ? "drop job" : "job"}>
+                <span>
+                  <MapPin size={16} />
+                  {hud.hasPassenger ? "Drop off" : "Pick up"} {job.name} · {distance} m
+                </span>
+                <strong>{hud.hasPassenger ? job.to : job.from}</strong>
+                <small>
+                  {hud.serviceState === "boarding"
+                    ? "Boarding…"
+                    : distance < 65
+                      ? hud.mode === "airborne"
+                        ? "Land by the curb"
+                        : "Brake in the taxi bay"
+                      : hud.turn ||
+                        (hud.hasPassenger ? `Comfort ${Math.round(hud.comfort * 100)}%` : `To ${job.to}`)}
+                </small>
+                <div className="condition">
+                  {hud.goal} · {hud.reward ? "$" + hud.reward + " bonus" : "Missed"}
+                </div>
+              </div>
+            </div>
+            <aside>
+              {hud.streak > 0 && <span>Clean streak ×{hud.streak}</span>}
+              <strong>
+                {hud.speed} <small>mph</small>
+              </strong>
+              <nav>
+                <button
+                  aria-pressed={hud.vehicle === "cab"}
+                  onClick={() => runtimeRef.current?.selectVehicle("cab")}
+                >
+                  <CarFront />1 Cab
+                </button>
+                <button
+                  aria-pressed={hud.vehicle === "plane"}
+                  onClick={() => runtimeRef.current?.selectVehicle("plane")}
+                >
+                  <Plane />2 Plane
+                </button>
+              </nav>
+            </aside>
+            <div className="touch">
+              <div>
+                {touchControl("a", "←")}
+                {touchControl("d", "→")}
+              </div>
+              <div>
+                {hud.vehicle === "plane" ? (
+                  <>
+                    {touchControl("q", "Climb")}
+                    {touchControl("e", "Descend")}
+                  </>
+                ) : (
+                  touchControl("shift", "Boost")
+                )}
+                {touchControl(" ", "Brake")}
+                {touchControl("s", "Rev")}
+                {touchControl("w", "Go")}
+              </div>
+            </div>
+            {debugEnabled && (
+              <output>
+                {hud.fps} FPS · {hud.playerX.toFixed(1)}, {hud.playerZ.toFixed(1)}
+              </output>
+            )}
+          </div>
+          {atlas && (
+            <Atlas hud={hud} close={closeMap} route={(a, b) => runtimeRef.current?.routeFor(a, b) ?? []} />
+          )}
+          {paused && !help && !atlas && (
+            <div className="overlay">
+              <section role="dialog" aria-modal="true">
+                <h2>{finished ? "Shift over" : "Paused"}</h2>
+                <p>
+                  ${hud.money} earned · {hud.rides} {hud.rides === 1 ? "ride" : "rides"} · ★{" "}
+                  {hud.rating.toFixed(1)}
+                </p>
+                {!finished && (
+                  <label className="weather">
+                    Weather
+                    <select
+                      value={weather}
+                      onChange={(event) => {
+                        const value = event.target.value as Weather;
+                        setWeather(value);
+                        if (runtimeRef.current) runtimeRef.current.weather = value;
+                      }}
+                    >
+                      {["Cycle", "Morning", "Sunset", "Night", "Rain"].map((item) => (
+                        <option key={item}>{item}</option>
+                      ))}
+                    </select>
+                  </label>
+                )}
+                {finished ? (
+                  <p>Best shift · ${best}</p>
+                ) : (
+                  <div className="radio">
+                    <Music2 />
+                    <span>{trackLabel(MUSIC_FILES[trackIndex])}</span>
+                    <button aria-label="Next track" onClick={nextTrack}>
+                      <SkipForward />
+                    </button>
+                    <input
+                      aria-label="Music volume"
+                      type="range"
+                      min={0}
+                      max={1}
+                      step={0.01}
+                      value={volume}
+                      onChange={(e) => setVolume(Number(e.target.value))}
+                    />
+                  </div>
+                )}
+                <button
+                  autoFocus
+                  className="stripe primary"
+                  onClick={() => (finished ? startGame(mode) : runtimeRef.current?.setPaused(false))}
+                >
+                  {finished ? "Play again" : "Resume"}
+                  <ChevronsRight />
+                </button>
+                {!finished && (
+                  <>
+                    {mode === "cruise" && hud.serviceState === "searching" && (
+                      <button className="stripe" onClick={() => runtimeRef.current?.skyport()}>
+                        Fly from Skyport <Plane />
+                      </button>
+                    )}
+                    <button className="stripe" onClick={() => setHelp(true)}>
+                      How to play
+                    </button>
+                    <button
+                      className="stripe"
+                      onClick={() => {
+                        runtimeRef.current?.recover();
+                        runtimeRef.current?.setPaused(false);
+                      }}
+                    >
+                      Return to road
+                    </button>
+                  </>
+                )}
+                <button className="stripe" onClick={leave}>
+                  Main menu
+                </button>
+              </section>
+            </div>
+          )}
+        </>
+      )}
+      {garage && (
+        <div className="overlay">
+          <section role="dialog" aria-modal="true" className="showroom">
+            <h2>Garage</h2>
+            <p>
+              Career · ${career.cash} earned · {career.rides} {career.rides === 1 ? "ride" : "rides"}
+              {career.rides > 0 && " · ★ " + (career.stars / career.rides).toFixed(1)}
+            </p>
+            <div className="studio">
+              <div
+                className="preview"
+                role="img"
+                aria-label={paints[paint].name + " " + builds[kit].name + " taxi"}
+                style={{ backgroundImage: "url(" + garage + ")" }}
               />
+              <div className="angles" role="group" aria-label="Camera angle">
+                {["Nose", "Front", "Side", "Rear", "Tail"].map((title, i) => {
+                  const angle = (i - 2) * 0.75;
+                  return (
+                    <button
+                      key={title}
+                      aria-pressed={view === angle}
+                      onClick={() => previewPaint(paint, kit, angle)}
+                    >
+                      {title}
+                    </button>
+                  );
+                })}
+              </div>
             </div>
-          </div>
-          <div className="music-widget">
-            <p className="music-title">Lofi Radio</p>
-            <p className="music-track">{trackLabel(MUSIC_FILES[trackIndex] ?? "")}</p>
-            <div className="music-controls">
-              <button type="button" onClick={toggleMusic}>{musicOn ? "Pause" : "Play"}</button>
-              <button type="button" onClick={nextTrack}>Next</button>
+            <div className="swatches">
+              {builds.map((build, i) => (
+                <button
+                  key={build.name}
+                  aria-pressed={kit === i}
+                  disabled={career.cash < build.unlock}
+                  onClick={() => previewPaint(paint, i)}
+                >
+                  {build.name}
+                  {career.cash < build.unlock && (
+                    <small>
+                      <Lock size={13} /> ${build.unlock}
+                    </small>
+                  )}
+                </button>
+              ))}
             </div>
-            <input
-              className="music-volume"
-              type="range"
-              min={0}
-              max={100}
-              value={Math.round(volume * 100)}
-              onChange={(event) => setVolume(Number(event.target.value) / 100)}
-              aria-label="Music volume"
-            />
-          </div>
+            <p>
+              {builds[kit].description} · {paints[paint].name}
+            </p>
+            <div className="swatches">
+              {paints.map((item, i) => (
+                <button
+                  key={item.name}
+                  disabled={item.unlock > best}
+                  aria-pressed={paint === i}
+                  onClick={() => previewPaint(i)}
+                >
+                  <i style={{ backgroundColor: item.color }} />
+                  {item.name}
+                  {item.unlock > best && (
+                    <small>
+                      <Lock size={13} />${item.unlock}
+                    </small>
+                  )}
+                </button>
+              ))}
+            </div>
+            <p>Career earnings unlock cab kits. Your best timed shift unlocks paint.</p>
+            <button autoFocus className="stripe primary" onClick={() => setGarage("")}>
+              Done
+              <ChevronsRight />
+            </button>
+          </section>
         </div>
-      </header>
-
-      {/* Compass Arrow */}
-      <div className="compass-widget">
-        <div className="compass-ring">
-          <svg viewBox="0 0 80 80" className="compass-arrow-svg">
-            <polygon
-              points="40,10 32,50 40,44 48,50"
-              fill={hud.hasPassenger ? "#fb7185" : "#2dd4bf"}
-              stroke="rgba(255,255,255,0.3)"
-              strokeWidth="1"
-              transform={`rotate(${compassAngle}, 40, 40)`}
-            />
-          </svg>
+      )}
+      {help && (
+        <div className="overlay">
+          <section role="dialog" aria-modal="true">
+            <button autoFocus className="icon close" aria-label="Close" onClick={() => setHelp(false)}>
+              <X />
+            </button>
+            <h2>How to play</h2>
+            <p>Earn as much as you can in three minutes, or take unlimited fares in Free Roam.</p>
+            <p>
+              Follow the arrows. Stop in the <b>mint curbside bay</b> to pick up, then the{" "}
+              <b className="pink">pink bay</b> to drop off. Stop midway along the pickup bay for a $10 tip.
+              Clean rides stack up to $50 extra per fare.
+            </p>
+            <dl>
+              <dt>Drive / steer</dt>
+              <dd>WASD · Arrows</dd>
+              <dt>Brake / boost</dt>
+              <dd>Space · Shift</dd>
+              <dt>Dispatch map</dt>
+              <dd>M · Tap radar</dd>
+              <dt>Cab / plane</dt>
+              <dd>1 · 2</dd>
+              <dt>Climb / descend</dt>
+              <dd>Q · E</dd>
+              <dt>Pause</dt>
+              <dd>Esc</dd>
+            </dl>
+            <p>
+              Pause to set the weather or fly from Skyport in Free Roam. To fly, accelerate and hold Climb.
+              Land before switching back.
+            </p>
+            <button className="stripe primary" onClick={() => setHelp(false)}>
+              Got it
+              <ChevronsRight />
+            </button>
+          </section>
         </div>
-        <div className="compass-info">
-          <span className="compass-dist">{distanceMeters}m</span>
-          <span className="compass-dir">{dirLabel}</span>
-          <span className={`compass-state ${hud.hasPassenger ? "dropoff" : "pickup"}`}>{hud.objective}</span>
-        </div>
-      </div>
-
-      {hud.serviceState !== "searching" ? (
-        <div className="service-pill">
-          <span className="service-badge">{serviceLabel}</span>
-        </div>
-      ) : null}
-
-      {hud.recentEvent ? <div className="event-toast">{hud.recentEvent}</div> : null}
-
-      <section className="hud-dock">
-        <div className="dock-item">
-          <p className="label">Objective</p>
-          <h2>{hud.objective}</h2>
-          <p className="meta">{hud.message}</p>
-        </div>
-      </section>
-
-      <div className="hud-footer">FPS {hud.fps}{debugEnabled ? " • DEBUG" : ""}</div>
-    </div>
+      )}
+    </main>
   );
 }
